@@ -1,9 +1,10 @@
 //! Small helpers for driving external processes without a shell.
 
 use crate::error::{AppError, AppResult};
+use crate::media::tools;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Spawn a process, streaming each stdout line to `on_line`.
 ///
@@ -23,14 +24,32 @@ pub fn spawn_streaming<F>(
 where
     F: FnMut(&str),
 {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            AppError::new("process_failed", format!("Could not start {}: {err}", bin.display()))
-        })?;
+    spawn_streaming_with_env(bin, args, &[], on_line)
+}
+
+/// Like [`spawn_streaming`], but applies extra environment variables to the
+/// child process (for example `PYTHONUTF8=1` for Python CLIs on Windows).
+pub fn spawn_streaming_with_env<F>(
+    bin: &Path,
+    args: &[String],
+    envs: &[(&str, &str)],
+    on_line: &mut F,
+) -> AppResult<StreamedProcess>
+where
+    F: FnMut(&str),
+{
+    let mut cmd = tools::command(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        AppError::new(
+            "process_failed",
+            format!("Could not start {}: {err}", bin.display()),
+        )
+    })?;
 
     let stderr_pipe = child
         .stderr
@@ -54,6 +73,57 @@ where
     Ok(StreamedProcess { status, stderr })
 }
 
+/// Like [`spawn_streaming`], but forwards both stdout and stderr lines to
+/// `on_line` in real time while still collecting the full stderr output for
+/// error reporting. Useful for tools like `whisper-cli` that report progress
+/// on stderr.
+pub fn spawn_streaming_with_stderr<F, G>(
+    bin: &Path,
+    args: &[String],
+    envs: &[(&str, &str)],
+    on_stdout: &mut F,
+    mut on_stderr: G,
+) -> AppResult<StreamedProcess>
+where
+    F: FnMut(&str),
+    G: FnMut(&str) + Send + 'static,
+{
+    let mut cmd = tools::command(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        AppError::new(
+            "process_failed",
+            format!("Could not start {}: {err}", bin.display()),
+        )
+    })?;
+
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::internal("missing stderr pipe"))?;
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        drain_lines(stderr_pipe, |line| {
+            buf.push_str(line);
+            buf.push('\n');
+            on_stderr(line);
+        });
+        buf
+    });
+
+    if let Some(stdout_pipe) = child.stdout.take() {
+        drain_lines(stdout_pipe, on_stdout);
+    }
+
+    let status = child.wait()?;
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(StreamedProcess { status, stderr })
+}
+
 /// Reads a child's pipe until EOF, handing every line to `on_line`.
 ///
 /// The pipe must stay open for the child's entire lifetime: if this loop
@@ -68,7 +138,7 @@ where
 ///   byte;
 /// * a panicking `on_line` is caught and only disables further callbacks —
 ///   draining continues so the pipe is never dropped while the child runs.
-fn drain_lines<R: Read, F: FnMut(&str)>(pipe: R, mut on_line: F) {
+pub(crate) fn drain_lines<R: Read, F: FnMut(&str)>(pipe: R, mut on_line: F) {
     let mut reader = BufReader::new(pipe);
     let mut buf: Vec<u8> = Vec::new();
     let mut callback_alive = true;
@@ -149,7 +219,7 @@ mod tests {
         let result = spawn_streaming(
             &exe,
             &[
-                "streaming_drains_stdout_containing_invalid_utf8".to_string(),
+                "media::process::tests::streaming_drains_stdout_containing_invalid_utf8".to_string(),
                 "SC_STREAM_CHILD".to_string(),
                 "--exact".to_string(),
                 "--nocapture".to_string(),

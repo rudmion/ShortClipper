@@ -10,13 +10,15 @@ use crate::media::progress;
 use crate::media::tools;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use tauri::AppHandle;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "flv", "wmv", "ts", "mts", "m2ts", "mpg", "mpeg",
     "3gp", "ogv",
 ];
+
+const YT_DLP_ENVS: &[(&str, &str)] = &[("PYTHONUTF8", "1"), ("PYTHONIOENCODING", "utf-8")];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -113,8 +115,11 @@ pub fn resolve(
 
 fn validate_url(url: &str) -> AppResult<String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("rtmp://")
-        || trimmed.starts_with("rtsp://") || trimmed.starts_with("mms://"))
+    if !(trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("rtmp://")
+        || trimmed.starts_with("rtsp://")
+        || trimmed.starts_with("mms://"))
     {
         return Err(AppError::invalid_input(
             "Поддерживаются только URL http(s), rtmp и rtsp.",
@@ -124,10 +129,17 @@ fn validate_url(url: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Reads a link's metadata with yt-dlp **without downloading any video
-/// bytes**: `-J` dumps one JSON document to stdout (a couple of seconds),
-/// carrying duration/resolution and the direct stream URLs the preview
-/// plays instantly. The full file is fetched later by `download_link`.
+fn yt_dlp_command(yt_dlp: &Path) -> std::process::Command {
+    let mut cmd = tools::command(yt_dlp);
+    for (k, v) in YT_DLP_ENVS {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Only pass browser cookies / cookies.txt when the user explicitly configured
+/// them. Auto-probing Chrome/Edge profiles on Windows fails under DPAPI app-bound
+/// encryption (Chrome 127+) and locked SQLite DBs even for public videos.
 fn yt_dlp_auth_args(cfg: &AppConfig) -> Vec<String> {
     if let Some(browser) = cfg
         .yt_dlp_browser
@@ -147,20 +159,7 @@ fn yt_dlp_auth_args(cfg: &AppConfig) -> Vec<String> {
         return vec!["--cookies".to_string(), path.to_string()];
     }
 
-    // YouTube increasingly challenges anonymous yt-dlp requests. When the
-    // user has a local browser profile, reuse its YouTube session automatically
-    // instead of making them export cookies by hand.
-    let home = dirs::home_dir();
-    let candidates = [
-        ("chrome", home.as_ref().map(|p| p.join("AppData/Local/Google/Chrome/User Data"))),
-        ("edge", home.as_ref().map(|p| p.join("AppData/Local/Microsoft/Edge/User Data"))),
-        ("firefox", home.as_ref().map(|p| p.join("AppData/Roaming/Mozilla/Firefox/Profiles"))),
-    ];
-    candidates
-        .into_iter()
-        .find_map(|(browser, profile)| profile.filter(|path| path.is_dir()).map(|_| browser))
-        .map(|browser| vec!["--cookies-from-browser".to_string(), browser.to_string()])
-        .unwrap_or_default()
+    Vec::new()
 }
 
 fn append_yt_dlp_runtime_args(args: &mut Vec<String>, cfg: &AppConfig) {
@@ -171,6 +170,17 @@ fn append_yt_dlp_runtime_args(args: &mut Vec<String>, cfg: &AppConfig) {
     }
 }
 
+fn append_ffmpeg_location_arg(args: &mut Vec<String>, cfg: &AppConfig) {
+    if let Ok(ffmpeg) = tools::ffmpeg(&cfg.tool_paths) {
+        args.push("--ffmpeg-location".to_string());
+        args.push(ffmpeg.display().to_string());
+    }
+}
+
+/// Reads a link's metadata with yt-dlp **without downloading any video
+/// bytes**: `-J` dumps one JSON document to stdout (a couple of seconds),
+/// carrying duration/resolution and the direct stream URLs the preview
+/// plays instantly. The full file is fetched later by `download_link`.
 fn extract_link(
     app: &AppHandle,
     url: &str,
@@ -185,6 +195,7 @@ fn extract_link(
     let selector = format_selector(max_height);
     let mut args = vec![
         "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
         "-J".to_string(),
         "-f".to_string(),
         selector,
@@ -192,7 +203,7 @@ fn extract_link(
     append_yt_dlp_runtime_args(&mut args, cfg);
     args.push(url.clone());
 
-    let output = Command::new(&yt_dlp)
+    let output = yt_dlp_command(&yt_dlp)
         .args(&args)
         .output()
         .map_err(|err| {
@@ -255,21 +266,43 @@ fn video_from_info(info: &serde_json::Value) -> AppResult<VideoInfo> {
         .with_hint("Возможно, ссылка ведёт на трансляцию или неподдерживаемый ресурс."));
     }
 
-    let width = info.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let req_video = info
+        .get("requested_formats")
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.iter().find(|f| codec_on(f, "vcodec")));
+
+    let width = info
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .filter(|w| *w > 0)
+        .or_else(|| req_video.and_then(|f| f.get("width").and_then(|v| v.as_u64())))
+        .unwrap_or(0) as u32;
     let height = info
         .get("height")
         .and_then(|v| v.as_u64())
+        .filter(|h| *h > 0)
+        .or_else(|| req_video.and_then(|f| f.get("height").and_then(|v| v.as_u64())))
         .unwrap_or(0) as u32;
     let fps = info
         .get("fps")
         .and_then(|v| v.as_f64())
         .filter(|f| *f > 0.0)
+        .or_else(|| {
+            req_video.and_then(|f| f.get("fps").and_then(|v| v.as_f64()).filter(|v| *v > 0.0))
+        })
         .unwrap_or(30.0);
 
     let video_codec = info
         .get("vcodec")
         .and_then(|v| v.as_str())
         .filter(|c| *c != "none" && !c.is_empty())
+        .or_else(|| {
+            req_video.and_then(|f| {
+                f.get("vcodec")
+                    .and_then(|v| v.as_str())
+                    .filter(|c| *c != "none" && !c.is_empty())
+            })
+        })
         .map(short_codec)
         .unwrap_or_else(|| "неизвестно".to_string());
     let audio_codec = audio_codec_of(info).map(|c| short_codec(&c));
@@ -278,6 +311,19 @@ fn video_from_info(info: &serde_json::Value) -> AppResult<VideoInfo> {
         .get("filesize")
         .or_else(|| info.get("filesize_approx"))
         .and_then(|v| v.as_u64())
+        .filter(|s| *s > 0)
+        .or_else(|| {
+            let list = info.get("requested_formats")?.as_array()?;
+            let sum: u64 = list
+                .iter()
+                .filter_map(|f| {
+                    f.get("filesize")
+                        .or_else(|| f.get("filesize_approx"))
+                        .and_then(|v| v.as_u64())
+                })
+                .sum();
+            (sum > 0).then_some(sum)
+        })
         .unwrap_or(0);
 
     let title = info
@@ -343,13 +389,18 @@ fn codec_on(format: &serde_json::Value, key: &str) -> bool {
 }
 
 /// Best directly playable URL for the `<video>` preview: a combined
-/// video+audio stream over plain HTTP(S). HLS/DASH manifests are skipped —
-/// the webview can't play them without extra libraries. Falls back to a
-/// silent video-only stream when no combined format exists.
+/// video+audio stream over plain HTTP(S), preferring H.264/MP4 so WebView2
+/// plays reliably without AV1 decode issues. Falls back to a silent
+/// video-only stream when no combined format exists.
 fn preview_url(info: &serde_json::Value) -> Option<String> {
     let formats = info.get("formats")?.as_array()?;
     let height_of = |f: &serde_json::Value| {
         f.get("height").and_then(|v| v.as_u64()).unwrap_or(0)
+    };
+    let is_h264 = |f: &serde_json::Value| {
+        f.get("vcodec")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c.starts_with("avc1") || c.starts_with("avc3"))
     };
 
     let pick = |combined: bool| -> Option<serde_json::Value> {
@@ -363,8 +414,9 @@ fn preview_url(info: &serde_json::Value) -> Option<String> {
             })
             .max_by_key(|f| {
                 (
-                    height_of(f),
+                    is_h264(f),
                     f.get("ext").and_then(|v| v.as_str()) == Some("mp4"),
+                    height_of(f),
                 )
             })
             .cloned()
@@ -408,7 +460,10 @@ pub fn resolve_file(path: &Path) -> AppResult<SourceInfo> {
             "unsupported_format",
             format!("Формат `.{extension}` не поддерживается."),
         )
-        .with_hint(format!("Поддерживаются: {}.", ALLOWED_EXTENSIONS.join(", "))));
+        .with_hint(format!(
+            "Поддерживаются: {}.",
+            ALLOWED_EXTENSIONS.join(", ")
+        )));
     }
 
     let display_name = path
@@ -442,8 +497,10 @@ pub fn download_link(
     // pick a video downloaded for a previous link.
     clear_download_cache(work_dir);
 
+    // Pure ASCII template prevents Windows MAX_PATH / forbidden-character /
+    // locale encoding issues on Cyrillic or emoji video titles.
     let output_template = work_dir
-        .join("%(title).80s.%(ext)s")
+        .join("source-%(id)s.%(ext)s")
         .display()
         .to_string();
 
@@ -463,6 +520,7 @@ pub fn download_link(
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--no-part".to_string(),
+        "--no-warnings".to_string(),
         // Fragments of one format are fetched in parallel — the single biggest
         // speed-up for HLS/DASH sources.
         "--concurrent-fragments".to_string(),
@@ -477,15 +535,11 @@ pub fn download_link(
         "after_move:filepath".to_string(),
         path_file.display().to_string(),
     ];
+    append_ffmpeg_location_arg(&mut args, cfg);
     append_yt_dlp_runtime_args(&mut args, cfg);
     args.push(url.clone());
 
-    progress::emit(
-        app,
-        "downloading",
-        0.0,
-        "Начинается загрузка…",
-    );
+    progress::emit(app, "downloading", 0.0, "Начинается загрузка…");
 
     // One `Destination:` line per stream (video, then audio); each stream
     // reports its own 0→100% run.
@@ -493,7 +547,7 @@ pub fn download_link(
     let mut max_overall = 0.0f64;
     let mut merging = false;
 
-    let result = process::spawn_streaming(&yt_dlp, &args, &mut |line| {
+    let result = process::spawn_streaming_with_env(&yt_dlp, &args, YT_DLP_ENVS, &mut |line| {
         if line.starts_with("[download] Destination:") {
             streams_started += 1;
             return;
@@ -545,12 +599,9 @@ pub fn download_link(
     })?;
 
     if !streamed.status.success() {
-        return Err(AppError::from_process(
-            "yt-dlp",
-            &streamed.stderr,
-            "",
-        )
-        .with_hint("Убедитесь, что ссылка доступна и не является приватной или с возрастным ограничением."));
+        return Err(AppError::from_process("yt-dlp", &streamed.stderr, "").with_hint(
+            "Убедитесь, что ссылка доступна и не является приватной или с возрастным ограничением.",
+        ));
     }
 
     progress::emit(app, "downloading", 100.0, "Загрузка завершена");
@@ -586,13 +637,19 @@ pub fn download_link(
     })
 }
 
-/// `bestvideo+bestaudio` by default, capped to the requested height when the
-/// UI asks for it — a 4K source is several times heavier than 1080p and the
-/// extra pixels never survive the vertical clip re-encode anyway.
+/// Prefer H.264 (`avc1`) + AAC (`mp4a`) first with clean fallbacks so renders
+/// and previews avoid slow software AV1 decoding.
 fn format_selector(max_height: Option<u32>) -> String {
     match max_height {
-        Some(height) => format!("bv*[height<={height}]+ba/b[height<={height}]/b"),
-        None => "bestvideo*+bestaudio/best".to_string(),
+        Some(height) => format!(
+            "bv*[height<={height}][vcodec^=avc1]+ba[acodec^=mp4a]/\
+             bv*[height<={height}][vcodec^=avc1]+ba/\
+             bv*[height<={height}]+ba/\
+             b[height<={height}]/b"
+        ),
+        None => {
+            "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*[vcodec^=avc1]+ba/bv*+ba/b".to_string()
+        }
     }
 }
 
@@ -643,6 +700,7 @@ pub fn fetch_audio(
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--no-part".to_string(),
+        "--no-warnings".to_string(),
         "--concurrent-fragments".to_string(),
         "4".to_string(),
         // Best audio only — video streams are never touched.
@@ -651,12 +709,13 @@ pub fn fetch_audio(
         "-o".to_string(),
         template,
     ];
+    append_ffmpeg_location_arg(&mut args, cfg);
     append_yt_dlp_runtime_args(&mut args, cfg);
     args.push(url.clone());
 
     progress::emit(app, "downloading", 0.0, "Скачиваем аудио…");
     let mut max_percent = 0.0f64;
-    let result = process::spawn_streaming(&yt_dlp, &args, &mut |line| {
+    let result = process::spawn_streaming_with_env(&yt_dlp, &args, YT_DLP_ENVS, &mut |line| {
         if let Some(percent) = parse_download_percent(line) {
             max_percent = max_percent.max(percent);
             progress::emit(
@@ -728,7 +787,168 @@ fn is_media_file(path: &Path) -> bool {
         .is_some_and(|ext| ALLOWED_EXTENSIONS.contains(&ext.as_str()))
 }
 
+struct StreamInput {
+    url: String,
+    headers: Option<String>,
+}
+
+fn is_direct_stream_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return true;
+    }
+    let without_query = lower.split(&['?', '#'][..]).next().unwrap_or(&lower);
+    [".m3u8", ".mpd", ".flv", ".ts", ".mp4", ".mkv", ".webm"]
+        .iter()
+        .any(|ext| without_query.ends_with(ext))
+}
+
+fn format_headers(
+    item: &serde_json::Value,
+    root: &serde_json::Value,
+) -> Option<String> {
+    let map = item
+        .get("http_headers")
+        .or_else(|| root.get("http_headers"))
+        .and_then(|v| v.as_object())?;
+    if map.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (k, v) in map {
+        if let Some(val) = v.as_str() {
+            out.push_str(&format!("{k}: {val}\r\n"));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Attempts to resolve YouTube Live / Twitch / Kick page URLs to direct media
+/// URLs using yt-dlp. Returns `None` if yt-dlp is unavailable or cannot parse
+/// the URL, so `capture_stream` can fall back to passing the URL to ffmpeg.
+fn resolve_stream_inputs(url: &str, cfg: &AppConfig) -> Option<(StreamInput, Option<StreamInput>)> {
+    let yt_dlp = tools::yt_dlp(&cfg.tool_paths).ok()?;
+    let mut args = vec![
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "-J".to_string(),
+        "-f".to_string(),
+        "best[height<=720][vcodec!=none][acodec!=none]/bestvideo[height<=720]+bestaudio/best[height<=720]/best".to_string(),
+    ];
+    append_yt_dlp_runtime_args(&mut args, cfg);
+    args.push(url.to_string());
+
+    let output = yt_dlp_command(&yt_dlp).args(&args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+
+    if let Some(req) = info.get("requested_formats").and_then(|v| v.as_array()) {
+        let video_item = req.iter().find(|f| codec_on(f, "vcodec"))?;
+        let video_url = video_item.get("url").and_then(|v| v.as_str())?;
+        let video_input = StreamInput {
+            url: video_url.to_string(),
+            headers: format_headers(video_item, &info),
+        };
+        let audio_input = req
+            .iter()
+            .find(|f| !codec_on(f, "vcodec") && codec_on(f, "acodec"))
+            .and_then(|a| {
+                let a_url = a.get("url").and_then(|v| v.as_str())?;
+                Some(StreamInput {
+                    url: a_url.to_string(),
+                    headers: format_headers(a, &info),
+                })
+            });
+        return Some((video_input, audio_input));
+    }
+
+    let direct_url = info.get("url").and_then(|v| v.as_str())?;
+    Some((
+        StreamInput {
+            url: direct_url.to_string(),
+            headers: format_headers(&info, &info),
+        },
+        None,
+    ))
+}
+
+fn push_stream_input_args(args: &mut Vec<String>, input: &StreamInput) {
+    let lower = input.url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        args.extend([
+            "-reconnect".to_string(),
+            "1".to_string(),
+            "-reconnect_streamed".to_string(),
+            "1".to_string(),
+            "-reconnect_delay_max".to_string(),
+            "5".to_string(),
+            "-rw_timeout".to_string(),
+            "30000000".to_string(),
+        ]);
+        if let Some(headers) = &input.headers {
+            args.push("-headers".to_string());
+            args.push(headers.clone());
+        }
+    }
+    args.push("-i".to_string());
+    args.push(input.url.clone());
+}
+
+fn build_capture_args(
+    primary: &StreamInput,
+    audio: Option<&StreamInput>,
+    seconds: f64,
+    out_path: &Path,
+    reencode: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+    ];
+    push_stream_input_args(&mut args, primary);
+    if let Some(audio_in) = audio {
+        push_stream_input_args(&mut args, audio_in);
+    }
+
+    args.extend(["-t".to_string(), format!("{seconds:.2}")]);
+
+    if audio.is_some() {
+        args.extend([
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "1:a:0".to_string(),
+        ]);
+    }
+
+    if reencode {
+        args.extend([
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-preset".to_string(),
+            "veryfast".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+        ]);
+    } else {
+        args.extend(["-c".to_string(), "copy".to_string()]);
+    }
+
+    args.extend(["-f".to_string(), "mp4".to_string()]);
+    if !reencode {
+        args.extend(["-progress".to_string(), "pipe:1".to_string(), "-nostats".to_string()]);
+    }
+    args.push(out_path.display().to_string());
+    args
+}
+
 /// Captures a slice of a live stream to a local file with ffmpeg.
+/// For web stream pages (YouTube Live, Twitch, Kick, etc.), resolves direct
+/// stream URLs via `yt-dlp` first and falls back to passing the URL directly.
 pub fn capture_stream(
     app: &AppHandle,
     url: &str,
@@ -748,24 +968,25 @@ pub fn capture_stream(
 
     progress::emit(app, "capturing", 0.0, "Подключение к трансляции…");
 
-    let args = vec![
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-        "-y".to_string(),
-        "-i".to_string(),
-        url.clone(),
-        "-t".to_string(),
-        format!("{seconds:.2}"),
-        "-c".to_string(),
-        "copy".to_string(),
-        "-f".to_string(),
-        "mp4".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-nostats".to_string(),
-        out_path.display().to_string(),
-    ];
+    let (primary, secondary) = if is_direct_stream_url(&url) {
+        (
+            StreamInput {
+                url: url.clone(),
+                headers: None,
+            },
+            None,
+        )
+    } else {
+        resolve_stream_inputs(&url, cfg).unwrap_or((
+            StreamInput {
+                url: url.clone(),
+                headers: None,
+            },
+            None,
+        ))
+    };
+
+    let args = build_capture_args(&primary, secondary.as_ref(), seconds, &out_path, false);
 
     let mut last_percent = -1.0f32;
     let result = process::spawn_streaming(&ffmpeg, &args, &mut |line| {
@@ -786,26 +1007,9 @@ pub fn capture_stream(
     if !result.status.success() {
         // Live sources often refuse `-c copy` into mp4 — retry re-encoding.
         let _ = std::fs::remove_file(&out_path);
-        let args = vec![
-            "-hide_banner".to_string(),
-            "-loglevel".to_string(),
-            "error".to_string(),
-            "-y".to_string(),
-            "-i".to_string(),
-            url.clone(),
-            "-t".to_string(),
-            format!("{seconds:.2}"),
-            "-c:v".to_string(),
-            "libx264".to_string(),
-            "-preset".to_string(),
-            "veryfast".to_string(),
-            "-c:a".to_string(),
-            "aac".to_string(),
-            "-f".to_string(),
-            "mp4".to_string(),
-            out_path.display().to_string(),
-        ];
-        let fallback = Command::new(&ffmpeg).args(&args).output()?;
+        let fallback_args =
+            build_capture_args(&primary, secondary.as_ref(), seconds, &out_path, true);
+        let fallback = tools::command(&ffmpeg).args(&fallback_args).output()?;
         if !fallback.status.success() {
             return Err(AppError::from_process(
                 "ffmpeg",
@@ -838,7 +1042,7 @@ pub fn capture_stream(
 /// Convenience for callers that only need a quiet child process.
 #[allow(dead_code)]
 pub fn run_quiet(bin: &Path, args: &[String]) -> AppResult<std::process::ExitStatus> {
-    let status = Command::new(bin)
+    let status = tools::command(bin)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -891,10 +1095,41 @@ mod tests {
     }
 
     #[test]
+    fn video_from_info_falls_back_to_requested_formats() {
+        let info = serde_json::json!({
+            "title": "Split format",
+            "duration": 20.0,
+            "requested_formats": [
+                {"vcodec": "avc1.640028", "acodec": "none", "width": 1280, "height": 720, "fps": 60.0, "filesize": 4000},
+                {"vcodec": "none", "acodec": "mp4a.40.2", "filesize_approx": 1000}
+            ]
+        });
+        let video = video_from_info(&info).expect("metadata from requested_formats");
+        assert_eq!((video.width, video.height), (1280, 720));
+        assert_eq!(video.fps, 60.0);
+        assert_eq!(video.video_codec, "h264");
+        assert_eq!(video.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(video.size_bytes, 5000);
+    }
+
+    #[test]
     fn preview_prefers_combined_direct_stream_over_hls() {
         // Combined https format wins; the m3u8 manifest is unplayable.
         let url = preview_url(&sample_info()).expect("a playable url");
         assert_eq!(url, "https://a/18.mp4");
+    }
+
+    #[test]
+    fn preview_prefers_h264_mp4_for_webview() {
+        let info = serde_json::json!({
+            "formats": [
+                {"url": "https://a/vp9.webm", "protocol": "https",
+                 "vcodec": "vp09.00.31.08", "acodec": "opus", "height": 720, "ext": "webm"},
+                {"url": "https://a/h264.mp4", "protocol": "https",
+                 "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360, "ext": "mp4"}
+            ]
+        });
+        assert_eq!(preview_url(&info).as_deref(), Some("https://a/h264.mp4"));
     }
 
     #[test]
@@ -928,5 +1163,37 @@ mod tests {
         let info = serde_json::json!({"title": "live?", "formats": []});
         let err = video_from_info(&info).expect_err("duration is required");
         assert_eq!(err.code, "invalid_source");
+    }
+
+    #[test]
+    fn auth_args_only_emit_when_explicitly_configured() {
+        let empty = AppConfig::default();
+        assert!(yt_dlp_auth_args(&empty).is_empty());
+
+        let with_browser = AppConfig {
+            yt_dlp_browser: Some("firefox".into()),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            yt_dlp_auth_args(&with_browser),
+            vec!["--cookies-from-browser", "firefox"]
+        );
+
+        let with_cookies = AppConfig {
+            yt_dlp_cookies: Some("C:\\cookies.txt".into()),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            yt_dlp_auth_args(&with_cookies),
+            vec!["--cookies", "C:\\cookies.txt"]
+        );
+    }
+
+    #[test]
+    fn direct_stream_url_detection_handles_pages_and_manifests() {
+        assert!(is_direct_stream_url("rtmp://live.example.com/app/key"));
+        assert!(is_direct_stream_url("https://cdn.example.com/live/index.m3u8?token=abc"));
+        assert!(!is_direct_stream_url("https://www.youtube.com/watch?v=live123"));
+        assert!(!is_direct_stream_url("https://www.twitch.tv/somechannel"));
     }
 }

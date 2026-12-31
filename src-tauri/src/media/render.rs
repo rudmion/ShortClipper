@@ -1,21 +1,33 @@
 //! The rendering pipeline: turns a source video + clip plan + style settings
 //! into final MP4 files, reporting progress through Tauri events.
 
-use crate::config::{AppConfig, resolve_output_dir};
+use crate::config::{resolve_output_dir, AppConfig};
 use crate::error::{AppError, AppResult};
 use crate::media::analyze;
 use crate::media::background::{self, BackgroundConfig};
+use crate::media::process;
 use crate::media::progress;
 use crate::media::segment::ClipPlan;
-use crate::media::subtitle::{self, SubtitlePosition, SubtitleStyle};
+use crate::media::subtitle::{self, SubtitleCue, SubtitlePosition, SubtitleStyle};
 use crate::media::tools;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tauri::AppHandle;
+
+const VALID_PRESETS: &[&str] = &[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+];
 
 /// Shared with the frontend through `cancel_render`.
 #[derive(Default)]
@@ -80,6 +92,25 @@ pub struct RenderSummary {
     pub clip_count: u32,
 }
 
+fn normalize_preset(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    VALID_PRESETS
+        .iter()
+        .copied()
+        .find(|p| p.eq_ignore_ascii_case(trimmed))
+        .unwrap_or("veryfast")
+}
+
+fn has_overlapping_cue(cues: &[SubtitleCue], clip: &ClipPlan) -> bool {
+    cues.iter().any(|cue| {
+        let start = cue.start - clip.start;
+        let end = cue.end - clip.start;
+        end > 0.0
+            && start < clip.duration
+            && (end.min(clip.duration) - start.max(0.0)) >= 0.05
+    })
+}
+
 pub fn render(
     app: &AppHandle,
     request: &RenderRequest,
@@ -89,6 +120,9 @@ pub fn render(
 ) -> AppResult<RenderSummary> {
     control.reset();
 
+    if request.source_path.trim().is_empty() {
+        return Err(AppError::invalid_input("Source video path is empty."));
+    }
     if request.clips.is_empty() {
         return Err(AppError::invalid_input("There are no clips to render."));
     }
@@ -109,6 +143,13 @@ pub fn render(
     } else {
         info.height
     };
+    if canvas_w == 0 || canvas_h == 0 {
+        return Err(AppError::invalid_input(
+            "Could not determine output video dimensions.",
+        ));
+    }
+
+    let preset = normalize_preset(&request.preset);
 
     // Output folder: explicit request wins, then persisted config, then Desktop.
     let output_dir = match request.output_dir.as_ref().filter(|d| !d.trim().is_empty()) {
@@ -171,9 +212,10 @@ pub fn render(
             clip_count,
         );
 
-        // Per-clip subtitle file with clip-local timestamps.
-        let ass_path = match (&request.subtitles, cues.is_empty()) {
-            (Some(sub), false) => {
+        // Per-clip subtitle file with clip-local timestamps; skip when no cue
+        // overlaps this clip window.
+        let ass_path = match (&request.subtitles, has_overlapping_cue(&cues, clip)) {
+            (Some(sub), true) => {
                 let path = work_dir.join(format!("clip-{index}.ass"));
                 let content = subtitle::cues_to_ass(
                     &cues,
@@ -194,11 +236,13 @@ pub fn render(
             canvas_w,
             canvas_h,
             clip.duration,
+            info.fps,
             ass_path.as_deref(),
         )
         .map_err(|message| AppError::new("background_failed", message))?;
 
-        let file_name = render_file_name(&request.filename_pattern, clip, &info.display_name);
+        let file_name =
+            render_file_name(&request.filename_pattern, clip, &info.display_name, clip_count);
         let output_path = output_dir.join(&file_name);
 
         let mut args: Vec<String> = vec![
@@ -208,13 +252,13 @@ pub fn render(
             "-y".to_string(),
             "-ss".to_string(),
             format!("{:.3}", clip.start),
-            "-t".to_string(),
-            format!("{:.3}", clip.duration),
             "-i".to_string(),
             request.source_path.clone(),
         ];
         args.extend(plan.extra_input_args);
         args.extend([
+            "-t".to_string(),
+            format!("{:.3}", clip.duration),
             "-filter_complex".to_string(),
             plan.filter_complex,
             "-map".to_string(),
@@ -224,7 +268,7 @@ pub fn render(
             "-c:v".to_string(),
             "libx264".to_string(),
             "-preset".to_string(),
-            request.preset.clone(),
+            preset.to_string(),
             "-crf".to_string(),
             request.crf.clamp(14, 34).to_string(),
             "-pix_fmt".to_string(),
@@ -249,6 +293,7 @@ pub fn render(
             index,
             clip_count,
             base_percent,
+            &output_path,
             control,
         )?;
 
@@ -284,6 +329,7 @@ pub fn render(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_one(
     app: &AppHandle,
     ffmpeg: &Path,
@@ -292,11 +338,12 @@ fn render_one(
     index: u32,
     clip_count: u32,
     base_percent: f32,
+    output_path: &Path,
     control: &RenderControl,
 ) -> AppResult<u64> {
     let started = Instant::now();
 
-    let mut child = Command::new(ffmpeg)
+    let mut child = tools::command(ffmpeg)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -309,10 +356,10 @@ fn render_one(
         .ok_or_else(|| AppError::internal("missing stderr pipe"))?;
     let stderr_thread = std::thread::spawn(move || {
         let mut buf = String::new();
-        for line in BufReader::new(stderr_pipe).lines().map_while(Result::ok) {
-            buf.push_str(&line);
+        process::drain_lines(stderr_pipe, |line| {
+            buf.push_str(line);
             buf.push('\n');
-        }
+        });
         buf
     });
 
@@ -323,14 +370,18 @@ fn render_one(
 
     let span = clip.duration.max(0.001);
     let mut last_emit = -1.0f32;
+    let mut cancelled = false;
 
-    for line in BufReader::new(stdout_pipe).lines().map_while(Result::ok) {
-        if control.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AppError::new("cancelled", "Rendering was cancelled."));
+    process::drain_lines(stdout_pipe, |line| {
+        if cancelled {
+            return;
         }
-        if let Some(done) = crate::media::process::out_time_seconds(&line) {
+        if control.is_cancelled() {
+            cancelled = true;
+            let _ = child.kill();
+            return;
+        }
+        if let Some(done) = process::out_time_seconds(line) {
             let local = ((done / span) * 100.0).clamp(0.0, 100.0) as f32;
             let overall = base_percent + (local / clip_count as f32);
             if (overall - last_emit).abs() >= 0.5 {
@@ -345,16 +396,18 @@ fn render_one(
                 );
             }
         }
-    }
+    });
 
     let status = child.wait()?;
     let stderr = stderr_thread.join().unwrap_or_default();
 
-    if control.is_cancelled() {
+    if cancelled || control.is_cancelled() {
+        let _ = std::fs::remove_file(output_path);
         return Err(AppError::new("cancelled", "Rendering was cancelled."));
     }
 
     if !status.success() {
+        let _ = std::fs::remove_file(output_path);
         return Err(AppError::from_process("ffmpeg", &stderr, ""));
     }
 
@@ -362,7 +415,14 @@ fn render_one(
 }
 
 /// `clip-{index}` → `clip-01.mp4`, with `{name}` → source file stem.
-fn render_file_name(pattern: &str, clip: &ClipPlan, source_name: &str) -> String {
+/// When rendering multiple clips and the pattern contains neither `{index}`
+/// nor `{start}`, appends `-{index}` automatically to avoid overwriting.
+fn render_file_name(
+    pattern: &str,
+    clip: &ClipPlan,
+    source_name: &str,
+    clip_count: u32,
+) -> String {
     let stem = Path::new(source_name)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -375,6 +435,8 @@ fn render_file_name(pattern: &str, clip: &ClipPlan, source_name: &str) -> String
         pattern.trim()
     };
 
+    let has_unique_token = pattern.contains("{index}") || pattern.contains("{start}");
+
     let filled = pattern
         .replace("{index}", &format!("{:02}", clip.index + 1))
         .replace("{start}", &format!("{:.0}", clip.start))
@@ -382,18 +444,22 @@ fn render_file_name(pattern: &str, clip: &ClipPlan, source_name: &str) -> String
         .replace("{name}", &stem);
 
     let filled = sanitize(&filled);
-    let filled = if filled.is_empty() {
+    let mut base = if filled.is_empty() {
         format!("clip-{:02}", clip.index + 1)
     } else {
         filled
     };
-    // ffmpeg picks its muxer from the extension — without one it aborts with
-    // "Unable to choose an output format". We always write MP4.
-    if filled.to_ascii_lowercase().ends_with(".mp4") {
-        filled
-    } else {
-        format!("{filled}.mp4")
+
+    let has_mp4 = base.to_ascii_lowercase().ends_with(".mp4");
+    if has_mp4 {
+        base.truncate(base.len() - 4);
     }
+
+    if clip_count > 1 && !has_unique_token {
+        base = format!("{base}-{:02}", clip.index + 1);
+    }
+
+    format!("{base}.mp4")
 }
 
 fn sanitize(name: &str) -> String {
@@ -406,4 +472,54 @@ fn sanitize(name: &str) -> String {
         })
         .collect();
     cleaned.trim().trim_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(index: u32, start: f64, duration: f64) -> ClipPlan {
+        ClipPlan {
+            index,
+            start,
+            duration,
+            end: start + duration,
+        }
+    }
+
+    #[test]
+    fn render_file_name_prevents_overwrites_without_index() {
+        assert_eq!(
+            render_file_name("highlight", &clip(0, 0.0, 10.0), "demo.mp4", 3),
+            "highlight-01.mp4"
+        );
+        assert_eq!(
+            render_file_name("highlight.mp4", &clip(1, 10.0, 10.0), "demo.mp4", 3),
+            "highlight-02.mp4"
+        );
+        assert_eq!(
+            render_file_name("highlight", &clip(0, 0.0, 10.0), "demo.mp4", 1),
+            "highlight.mp4"
+        );
+    }
+
+    #[test]
+    fn render_file_name_sanitizes_and_expands_tokens() {
+        assert_eq!(
+            render_file_name("{name}_{index}_{duration}s", &clip(2, 15.0, 20.0), "my*clip?.mp4", 4),
+            "my_clip__03_20s.mp4"
+        );
+        assert_eq!(
+            render_file_name("part-{start}", &clip(1, 30.0, 10.0), "demo.mp4", 3),
+            "part-30.mp4"
+        );
+    }
+
+    #[test]
+    fn preset_validation_falls_back_to_veryfast() {
+        assert_eq!(normalize_preset("fast"), "fast");
+        assert_eq!(normalize_preset(" MEDIUM "), "medium");
+        assert_eq!(normalize_preset("bogus"), "veryfast");
+        assert_eq!(normalize_preset(""), "veryfast");
+    }
 }

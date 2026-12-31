@@ -11,6 +11,8 @@ use crate::media::source;
 use crate::media::tools;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 use tauri::AppHandle;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -196,13 +198,20 @@ pub fn generate(
     };
 
     let ffmpeg = tools::ffmpeg(&cfg.tool_paths)?;
+    if tools::whisper(&cfg.tool_paths).is_err() {
+        progress::emit(app, "preparing", 10.0, "Скачиваем whisper.cpp…");
+    }
     let whisper = tools::ensure_whisper(&cfg.tool_paths)?;
 
     std::fs::create_dir_all(work_dir)?;
     let audio_path = work_dir.join("speech.wav");
     let base_path = work_dir.join("transcript");
 
-    // 1. Mono16 kHz WAV — the format whisper models expect.
+    // Clean stale speech/SRT artifacts from previous runs so `find_srt` can
+    // never accidentally pick up an old transcript.
+    clean_stale_subtitles(work_dir, &audio_path);
+
+    // 1. Mono 16 kHz WAV — the format whisper models expect.
     progress::emit(app, "extracting", 0.0, "Extracting audio…");
     let extract_args = vec![
         "-hide_banner".to_string(),
@@ -220,9 +229,7 @@ pub fn generate(
         "pcm_s16le".to_string(),
         audio_path.display().to_string(),
     ];
-    let extract = std::process::Command::new(&ffmpeg)
-        .args(&extract_args)
-        .output()?;
+    let extract = tools::command(&ffmpeg).args(&extract_args).output()?;
     if !extract.status.success() {
         return Err(AppError::from_process(
             "ffmpeg",
@@ -240,25 +247,41 @@ pub fn generate(
         .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
         .map(str::to_string);
 
+    let model_opt = request
+        .model_path
+        .as_deref()
+        .or(cfg.whisper_model.as_deref());
+    let is_default_model = model_opt.map(|m| m.trim().is_empty()).unwrap_or(true);
+    let default_model_path = crate::config::config_dir()
+        .join("models")
+        .join("ggml-base.bin");
+    if is_default_model && is_whisper_cpp(&whisper) && !default_model_path.is_file() {
+        progress::emit(
+            app,
+            "preparing",
+            50.0,
+            "Скачиваем модель Whisper (ggml-base.bin)…",
+        );
+    }
+
     let (engine, args) = build_whisper_command(
         &whisper,
         &audio_path,
         &base_path,
         work_dir,
-        request
-            .model_path
-            .as_deref()
-            .or(cfg.whisper_model.as_deref()),
+        model_opt,
         language.as_deref(),
     )?;
 
     progress::emit(app, "transcribing", 0.0, "Transcribing speech…");
 
-    let mut last_percent = -1.0f32;
-    let result = crate::media::process::spawn_streaming(&whisper, &args, &mut |line| {
+    let last_percent = Arc::new(AtomicI32::new(-1));
+    let emit_progress = |app: &AppHandle, last: &AtomicI32, line: &str| {
         if let Some(percent) = parse_whisper_progress(line) {
-            if (percent - last_percent).abs() >= 1.0 {
-                last_percent = percent;
+            let rounded = percent.round() as i32;
+            let prev = last.load(Ordering::Relaxed);
+            if rounded > prev {
+                last.store(rounded, Ordering::Relaxed);
                 progress::emit(
                     app,
                     "transcribing",
@@ -267,15 +290,21 @@ pub fn generate(
                 );
             }
         }
-    })?;
+    };
+
+    let stderr_app = app.clone();
+    let stderr_last = Arc::clone(&last_percent);
+    let stdout_last = Arc::clone(&last_percent);
+    let result = crate::media::process::spawn_streaming_with_stderr(
+        &whisper,
+        &args,
+        &[],
+        &mut |line| emit_progress(app, &stdout_last, line),
+        move |line| emit_progress(&stderr_app, &stderr_last, line),
+    )?;
 
     if !result.status.success() {
-        return Err(AppError::from_process(
-            &engine,
-            &result.stderr,
-            "",
-        )
-        .with_hint(
+        return Err(AppError::from_process(&engine, &result.stderr, "").with_hint(
             "Check the whisper binary and model path in Settings → Tools, or disable subtitles.",
         ));
     }
@@ -315,6 +344,31 @@ pub fn generate(
     })
 }
 
+fn clean_stale_subtitles(work_dir: &Path, audio_path: &Path) {
+    let _ = std::fs::remove_file(audio_path);
+    if let Ok(entries) = std::fs::read_dir(work_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn is_whisper_cpp(whisper: &Path) -> bool {
+    let file_name = whisper
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name.as_str());
+    stem.contains("whisper-cli") || stem.contains("whisper-cpp") || stem == "main"
+}
+
 fn build_whisper_command(
     whisper: &Path,
     audio: &Path,
@@ -323,33 +377,9 @@ fn build_whisper_command(
     model: Option<&str>,
     language: Option<&str>,
 ) -> AppResult<(String, Vec<String>)> {
-    let file_name = whisper
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    // Drop the Windows `.exe` suffix before matching the binary flavour.
-    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name.as_str());
-
-    let is_cpp = stem.contains("whisper-cli") || stem.contains("whisper-cpp") || stem == "main";
-
-    if is_cpp {
+    if is_whisper_cpp(whisper) {
         let model_path = resolve_model_path(model)?;
-        let mut args = vec![
-            "-m".to_string(),
-            model_path.display().to_string(),
-            "-f".to_string(),
-            audio.display().to_string(),
-            "-osrt".to_string(),
-            "-of".to_string(),
-            base.display().to_string(),
-            "-r".to_string(),
-            "False".to_string(),
-        ];
-        if let Some(lang) = language {
-            args.push("-l".to_string());
-            args.push(lang.to_string());
-        }
-        return Ok(("whisper.cpp".to_string(), args));
+        return Ok(build_whisper_cpp_args(audio, base, &model_path, language));
     }
 
     // OpenAI-style `whisper` CLI: positional audio, flags for output.
@@ -372,6 +402,27 @@ fn build_whisper_command(
         args.push(lang.to_string());
     }
     Ok(("whisper".to_string(), args))
+}
+
+fn build_whisper_cpp_args(
+    audio: &Path,
+    base: &Path,
+    model_path: &Path,
+    language: Option<&str>,
+) -> (String, Vec<String>) {
+    let args = vec![
+        "-m".to_string(),
+        model_path.display().to_string(),
+        "-f".to_string(),
+        audio.display().to_string(),
+        "-osrt".to_string(),
+        "-of".to_string(),
+        base.display().to_string(),
+        "-pp".to_string(),
+        "-l".to_string(),
+        language.unwrap_or("auto").to_string(),
+    ];
+    ("whisper.cpp".to_string(), args)
 }
 
 /// `ggml-base.bin` → `base`, `/models/medium.bin` → `medium`.
@@ -470,7 +521,8 @@ pub struct SubtitleCue {
 }
 
 pub fn parse_srt(content: &str) -> Vec<SubtitleCue> {
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();
 
     for block in normalized.split("\n\n") {
@@ -486,10 +538,10 @@ pub fn parse_srt(content: &str) -> Vec<SubtitleCue> {
                 break;
             }
         }
+        // Every remaining non-empty line after `-->` is dialogue text
+        // (including numeric lines like "2026" or "100").
         for line in lines {
-            if !line.chars().all(|c| c.is_ascii_digit()) {
-                text.push(line.to_string());
-            }
+            text.push(line.to_string());
         }
 
         if let (Some(s), Some(e)) = (start, end) {
@@ -719,19 +771,19 @@ fn animation_tags(
             format!("{{\\an{alignment}\\pos({x:.0},{y:.0})\\fad(450,0)}}")
         }
         SubtitleAnimation::SlideUp => {
-            // Start 0.7 em below the final spot and slide up into place.
+            // Start 0.7 em below the final spot and slide up into place over 250 ms.
             let from = y + (font_size * 0.7).round();
-            format!("{{\\an{alignment}\\move({x:.0},{from:.0},{x:.0},{y:.0})\\fad(150,0)}}")
+            format!("{{\\an{alignment}\\move({x:.0},{from:.0},{x:.0},{y:.0},0,250)\\fad(150,0)}}")
         }
         SubtitleAnimation::SlideDown => {
             let from = y - (font_size * 0.7).round();
-            format!("{{\\an{alignment}\\move({x:.0},{from:.0},{x:.0},{y:.0})\\fad(150,0)}}")
+            format!("{{\\an{alignment}\\move({x:.0},{from:.0},{x:.0},{y:.0},0,250)\\fad(150,0)}}")
         }
         SubtitleAnimation::Pop => {
             // Scale from 55% to 100% over 400 ms with a small overshoot.
             format!(
-                "{{\\an{alignment}\\pos({x:.0},{y:.0})\\fscx(55)\\fscy(55)\
-                 \\t(0,300,\\fscx(108)\\fscy(108))\\t(300,400,\\fscx(100)\\fscy(100))\
+                "{{\\an{alignment}\\pos({x:.0},{y:.0})\\fscx55\\fscy55\
+                 \\t(0,300,\\fscx108\\fscy108)\\t(300,400,\\fscx100\\fscy100)\
                  \\fad(120,0)}}"
             )
         }
@@ -782,6 +834,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_srt_with_bom_and_numeric_dialogue_lines() {
+        let bom_srt = "\u{feff}1\n00:00:00,500 --> 00:00:02,000\n2026\n\n2\n00:00:02,500 --> 00:00:04,000\n100\n";
+        let cues = parse_srt(bom_srt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].lines, vec!["2026".to_string()]);
+        assert_eq!(cues[1].lines, vec!["100".to_string()]);
+    }
+
+    #[test]
+    fn whisper_cpp_command_uses_valid_flags_and_language() {
+        let (engine, args_auto) = build_whisper_cpp_args(
+            Path::new("speech.wav"),
+            Path::new("transcript"),
+            Path::new("ggml-base.bin"),
+            None,
+        );
+        assert_eq!(engine, "whisper.cpp");
+        assert!(!args_auto.contains(&"-r".to_string()));
+        assert!(args_auto.contains(&"-pp".to_string()));
+        assert!(args_auto.contains(&"-osrt".to_string()));
+        assert!(args_auto.contains(&"-of".to_string()));
+        assert!(args_auto.windows(2).any(|w| w == ["-l", "auto"]));
+
+        let (_, args_ru) = build_whisper_cpp_args(
+            Path::new("speech.wav"),
+            Path::new("transcript"),
+            Path::new("ggml-base.bin"),
+            Some("ru"),
+        );
+        assert!(args_ru.windows(2).any(|w| w == ["-l", "ru"]));
+    }
+
+    #[test]
     fn ass_shifts_times_into_clip_local_time() {
         let cues = parse_srt(SRT);
         let clip = ClipPlan {
@@ -802,8 +887,9 @@ mod tests {
         assert!(ass.contains("PlayResX: 1080"));
         assert!(ass.contains("PlayResY: 1920"));
         // The cue at 1s lies outside the 30–40s window and must be dropped.
-        assert!(!ass.contains("Hello world"));
-        assert!(ass.contains("Second line"));
+        assert!(!ass.contains("Hello"));
+        assert!(ass.contains("Second"));
+        assert!(ass.contains("line"));
         // 31s − 30s start → 0:00:01.00
         assert!(ass.contains("0:00:01.00"));
         assert!(ass.contains("\\pos("));
@@ -880,11 +966,16 @@ mod tests {
 
         assert!(render(SubtitleAnimation::None).contains("\\pos("));
         assert!(render(SubtitleAnimation::Fade).contains("\\fad(450,0)"));
-        assert!(render(SubtitleAnimation::SlideUp).contains("\\move("));
-        assert!(render(SubtitleAnimation::SlideDown).contains("\\move("));
+        let slide_up = render(SubtitleAnimation::SlideUp);
+        assert!(slide_up.contains("\\move("));
+        assert!(slide_up.contains(",0,250)"));
+        let slide_down = render(SubtitleAnimation::SlideDown);
+        assert!(slide_down.contains("\\move("));
+        assert!(slide_down.contains(",0,250)"));
         let pop = render(SubtitleAnimation::Pop);
-        assert!(pop.contains("\\fscx(55)"));
-        assert!(pop.contains("\\t(0,300"));
+        assert!(pop.contains("\\fscx55\\fscy55"));
+        assert!(pop.contains("\\t(0,300,\\fscx108\\fscy108)"));
+        assert!(pop.contains("\\t(300,400,\\fscx100\\fscy100)"));
         // Unknown/missing JSON fields fall back to the default (no animation).
         let json = serde_json::from_str::<SubtitleStyle>("{}").unwrap();
         assert_eq!(json.animation, SubtitleAnimation::None);

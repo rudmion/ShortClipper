@@ -39,7 +39,7 @@ impl Default for BackgroundConfig {
 /// Everything ffmpeg needs beyond the source file.
 #[derive(Debug)]
 pub struct FilterPlan {
-    /// Extra inputs (e.g. `color=` lavfi source or a still image).
+    /// Extra inputs (e.g. a still image for `BackgroundKind::Image`).
     pub extra_input_args: Vec<String>,
     /// `-filter_complex` graph producing `[vout]`.
     pub filter_complex: String,
@@ -50,6 +50,7 @@ pub fn build(
     canvas_w: u32,
     canvas_h: u32,
     duration: f64,
+    source_fps: f64,
     ass_path: Option<&Path>,
 ) -> Result<FilterPlan, String> {
     let w = canvas_w.max(2);
@@ -59,20 +60,14 @@ pub fn build(
     let h = h - (h % 2);
 
     let mut extra_input_args: Vec<String> = Vec::new();
-    let bg_label = "[bgsrc]";
 
-    let bg_stage = match background.kind {
+    let mut chain = match background.kind {
         BackgroundKind::Solid => {
             let color = hex_to_ffmpeg(&background.color);
-            extra_input_args.extend([
-                "-f".to_string(),
-                "lavfi".to_string(),
-                "-t".to_string(),
-                format!("{duration:.3}"),
-                "-i".to_string(),
-                format!("color=c={color}:s={w}x{h}"),
-            ]);
-            format!("[1:v]format=rgb24,setsar=1{bg_label}")
+            format!(
+                "[0:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,\
+pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={color},setsar=1"
+            )
         }
         BackgroundKind::Image => {
             let path = background
@@ -83,9 +78,16 @@ pub fn build(
             if !Path::new(path).is_file() {
                 return Err(format!("Background image not found: {path}"));
             }
+            let fps = if source_fps.is_finite() {
+                source_fps.clamp(1.0, 120.0)
+            } else {
+                30.0
+            };
             extra_input_args.extend([
                 "-loop".to_string(),
                 "1".to_string(),
+                "-framerate".to_string(),
+                format!("{fps:.3}"),
                 "-t".to_string(),
                 format!("{duration:.3}"),
                 "-i".to_string(),
@@ -93,26 +95,27 @@ pub fn build(
             ]);
             format!(
                 "[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,\
-crop={w}:{h},setsar=1{bg_label}"
+crop={w}:{h},setsar=1,setpts=PTS-STARTPTS[bgsrc];\
+[0:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fgsrc];\
+[bgsrc][fgsrc]overlay=(W-w)/2:(H-h)/2:shortest=1"
             )
         }
         BackgroundKind::Blur => {
-            let sigma = (background.blur_strength.clamp(1.0, 100.0) * 1.2).max(2.0);
+            let bw = ((w / 4).max(64)) & !1;
+            let bh = ((h / 4).max(64)) & !1;
+            let sigma = (background.blur_strength.clamp(1.0, 100.0) * 0.3).clamp(1.0, 40.0);
             format!(
-                "[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,\
-crop={w}:{h},gblur=sigma={sigma:.1},setsar=1{bg_label}"
+                "[0:v]setpts=PTS-STARTPTS,split=2[bg_in][fg_in];\
+[bg_in]scale={bw}:{bh}:force_original_aspect_ratio=increase,\
+crop={bw}:{bh},gblur=sigma={sigma:.1},scale={w}:{h}:flags=bilinear,setsar=1[bgsrc];\
+[fg_in]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fgsrc];\
+[bgsrc][fgsrc]overlay=(W-w)/2:(H-h)/2:shortest=1"
             )
         }
     };
 
-    let fg_stage = format!(
-        "[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fgsrc]"
-    );
-
-    let mut chain = format!("{bg_stage};{fg_stage};{bg_label}[fgsrc]overlay=(W-w)/2:(H-h)/2");
-
     if let Some(ass) = ass_path {
-        chain.push_str(&format!(",ass={}", escape_filter_path(ass)));
+        chain.push_str(&format!(",ass=filename='{}'", escape_filter_path(ass)));
     }
 
     chain.push_str(",format=yuv420p[vout]");
@@ -123,14 +126,17 @@ crop={w}:{h},gblur=sigma={sigma:.1},setsar=1{bg_label}"
     })
 }
 
-/// ffmpeg filtergraph-safe path: forward slashes, escaped separators.
+/// ffmpeg filtergraph-safe path: forward slashes and escaped special characters.
 fn escape_filter_path(path: &Path) -> String {
     path.display()
         .to_string()
         .replace('\\', "/")
         .replace(':', "\\:")
-        .replace(',', "\\,")
         .replace('\'', "\\'")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
 }
 
 fn hex_to_ffmpeg(hex: &str) -> String {
@@ -162,36 +168,32 @@ mod tests {
     }
 
     #[test]
-    fn solid_background_adds_a_lavfi_colour_input() {
-        let plan = build(&config(BackgroundKind::Solid), 1080, 1920, 12.5, None)
+    fn solid_background_uses_pad_without_extra_input() {
+        let plan = build(&config(BackgroundKind::Solid), 1080, 1920, 12.5, 30.0, None)
             .expect("solid plan");
-        assert_eq!(plan.extra_input_args[0], "-f");
-        assert!(plan.extra_input_args.contains(&"lavfi".to_string()));
-        assert!(
-            plan.extra_input_args
-                .contains(&"color=c=0x112233:s=1080x1920".to_string())
-        );
-        assert!(plan.filter_complex.contains("[1:v]"));
-        assert!(plan.filter_complex.contains("overlay=(W-w)/2:(H-h)/2"));
+        assert!(plan.extra_input_args.is_empty(), "solid needs no lavfi input");
+        assert!(plan.filter_complex.contains("pad=1080:1920:"));
+        assert!(plan.filter_complex.contains("color=0x112233"));
         assert!(plan.filter_complex.contains("format=yuv420p[vout]"));
     }
 
     #[test]
-    fn blur_background_reuses_the_source_frame() {
-        let plan = build(&config(BackgroundKind::Blur), 1080, 1920, 10.0, None)
+    fn blur_background_uses_split_and_downscaled_gblur() {
+        let plan = build(&config(BackgroundKind::Blur), 1080, 1920, 10.0, 30.0, None)
             .expect("blur plan");
         assert!(plan.extra_input_args.is_empty(), "blur needs no extra input");
-        assert!(plan.filter_complex.contains("gblur=sigma="));
-        // Source is read twice: once blurred as background, once as foreground.
-        assert!(plan.filter_complex.starts_with("[0:v]"));
-        assert_eq!(plan.filter_complex.matches("[0:v]").count(), 2);
+        assert!(plan.filter_complex.contains("split=2[bg_in][fg_in]"));
+        assert!(plan.filter_complex.contains("scale=270:480:"));
+        assert!(plan.filter_complex.contains("gblur=sigma=15.0"));
+        assert!(plan.filter_complex.contains("overlay=(W-w)/2:(H-h)/2:shortest=1"));
+        assert_eq!(plan.filter_complex.matches("[0:v]").count(), 1);
     }
 
     #[test]
     fn missing_image_reports_an_actionable_error() {
         let mut cfg = config(BackgroundKind::Image);
         cfg.image_path = None;
-        let error = build(&cfg, 1920, 1080, 10.0, None).expect_err("no image");
+        let error = build(&cfg, 1920, 1080, 10.0, 30.0, None).expect_err("no image");
         assert!(error.contains("background image"));
     }
 
@@ -202,18 +204,21 @@ mod tests {
             1080,
             1920,
             10.0,
-            Some(Path::new("C:\\work\\clip-1.ass")),
+            30.0,
+            Some(Path::new("C:\\my work\\[clip],1;2\\clip-1.ass")),
         )
         .expect("plan");
-        assert!(plan.filter_complex.contains("ass=C\\:/work/clip-1.ass"));
+        assert!(plan
+            .filter_complex
+            .contains("ass=filename='C\\:/my work/\\[clip\\]\\,1\\;2/clip-1.ass'"));
     }
 
     #[test]
     fn dimensions_are_forced_even_for_yuv420p() {
-        let plan = build(&config(BackgroundKind::Solid), 1081, 1921, 5.0, None).expect("plan");
-        assert!(plan
-            .extra_input_args
-            .contains(&"color=c=0x112233:s=1080x1920".to_string()));
+        let plan = build(&config(BackgroundKind::Solid), 1081, 1921, 5.0, 30.0, None)
+            .expect("plan");
+        assert!(plan.filter_complex.contains("scale=1080:1920:"));
+        assert!(plan.filter_complex.contains("pad=1080:1920:"));
     }
 
     #[test]
